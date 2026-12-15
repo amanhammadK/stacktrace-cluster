@@ -1,191 +1,174 @@
-# Bug Triage Agent
+# stacktrace-cluster
 
-[![MCP](https://img.shields.io/badge/MCP-Compatible-blue)](https://modelcontextprotocol.io)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.6-blue)](https://www.typescriptlang.org)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+Deterministic Python, JavaScript/Node.js, and Java traceback normalizer, fingerprint deduplicator, and crash-log clustering CLI.
 
-AI-powered MCP server for automated bug report triage — severity classification, component detection, effort estimation, and next-step recommendations.
+`stacktrace-cluster` reads raw multi-line application logs or JSONL crash dumps, strips volatile runtime tokens (memory addresses, UUIDs, timestamps, numeric IDs, IPv4 addresses, and host/container mount prefixes), extracts canonical call-frame fingerprints, groups duplicate crashes by root application frame and exception type, ranks clusters by frequency, recency, and blast radius, and writes Markdown triage tables or structured JSON.
 
-## Features
+Pure Python 3.10+ standard library runtime with zero mandatory third-party dependencies.
 
-- **Severity Classification** — Automatically categorizes bugs as blocker, critical, major, minor, or trivial based on linguistic signals
-- **Component Detection** — Maps bug reports to 12 components (auth, frontend, API, database, DevOps, payments, security, notifications, search, storage, performance, testing)
-- **Type Detection** — Distinguishes between bugs, regressions, feature requests, and security issues
-- **Effort Estimation** — Provides time estimates from trivial (<1 hour) to epic (2+ days)
-- **Environment Detection** — Identifies affected platforms (Windows, macOS, Linux, iOS, Android, browsers)
-- **Reproducibility Analysis** — Detects whether reproduction steps are provided
-- **Smart Assignee Routing** — Suggests the appropriate team based on component analysis
-- **Next Steps Generation** — Produces actionable recommendations based on severity and type
-- **Dual Mode** — Works with or without an LLM; falls back to deterministic rule-based analysis
+## Architecture and Dataflow
 
-## Architecture
-
-```
-┌─────────────────────────────────────────┐
-│           MCP Client (IDE/Agent)        │
-└──────────────────┬──────────────────────┘
-                   │ tools/call
-                   ▼
-┌─────────────────────────────────────────┐
-│         Bug Triage MCP Server           │
-│  ┌─────────────┐  ┌─────────────────┐  │
-│  │  triage_bug  │  │  Deterministic  │  │
-│  │   (LLM)     │  │    Engine       │  │
-│  └──────┬──────┘  └────────┬────────┘  │
-│         │                  │            │
-│         ▼                  ▼            │
-│  ┌─────────────────────────────────┐   │
-│  │     Signal Extraction Layer     │   │
-│  │  • Severity patterns            │   │
-│  │  • Component keywords           │   │
-│  │  • Type detection               │   │
-│  │  • Environment extraction       │   │
-│  └─────────────────────────────────┘   │
-└─────────────────────────────────────────┘
+```text
+  Raw Logs / JSONL Crash Dumps (stdin or files)
+                      |
+                      v
+             +-----------------+
+             |  parser.py      |  Detect text vs JSONL; extract Python, JS/Node,
+             |                 |  and Java traces (innermost-first frames + metadata)
+             +-----------------+
+                      |
+                      v
+             +-----------------+
+             |  normalizer.py  |  Strip mount prefixes, normalize paths & tokens
+             |                 |  (UUID, 0xADDR, @hash, timestamps, IPs, numeric IDs)
+             +-----------------+
+                      |
+                      v
+             +-----------------+
+             |  fingerprint.py |  Skip vendor/stdlib frames; hash canonical
+             |                 |  (language | exception | root application frame)
+             +-----------------+
+                      |
+                      v
+             +-----------------+
+             |  cluster.py     |  Deduplicate by SHA-256 fingerprint; score by
+             |                 |  frequency + recency decay + blast radius
+             +-----------------+
+                      |
+                      v
+             +-----------------+
+             |  formatter.py   |  Emit Markdown triage table or structured JSON
+             +-----------------+
 ```
 
 ## Installation
 
-```bash
-npm install bug-triage-agent
-```
-
-### From Source
+Install directly from GitHub:
 
 ```bash
-git clone https://github.com/your-org/bug-triage-agent.git
-cd bug-triage-agent
-npm install
-npm run build
+pip install git+https://github.com/amanhammadK/stacktrace-cluster.git
 ```
 
-## Usage
-
-### As an MCP Server
-
-```json
-{
-  "mcpServers": {
-    "bug-triage": {
-      "command": "node",
-      "args": ["path/to/bug-triage-agent/dist/index.js"]
-    }
-  }
-}
-```
-
-### Calling the Tool
-
-```typescript
-// Via MCP protocol
-const result = await client.callTool({
-  name: "triage_bug",
-  arguments: {
-    title: "Login page crashes on invalid email format",
-    description: "When a user enters an email with special characters like + or #, the login page throws an unhandled exception and displays a white screen. Stack trace shows TypeError in validateEmail().",
-    logs: "TypeError: Cannot read property 'match' of null\n    at validateEmail (auth.js:42)\n    at handleSubmit (LoginForm.tsx:87)"
-  }
-});
-```
-
-### Response Format
-
-```json
-{
-  "status": "completed",
-  "method": "deterministic",
-  "result": {
-    "severity": "critical",
-    "component": "authentication",
-    "type": "bug",
-    "reproducible": false,
-    "suggestedAssignee": "auth-team",
-    "estimatedEffort": "Medium (4-8 hours)",
-    "environment": ["Chrome"],
-    "reasoning": "Severity classified as \"critical\" based on 2 signal(s): \"crashes\" → blocker; \"unhandled exception\" → blocker. Component identified as \"authentication\" from content analysis.",
-    "confidence": 0.82,
-    "nextSteps": [
-      "Escalate immediately to on-call engineering",
-      "Create incident ticket if production-impacting",
-      "Reproduce the issue in development environment",
-      "Check for related tickets in the last 30 days",
-      "Request reproduction steps from reporter",
-      "Review related files: auth.js, LoginForm.tsx"
-    ]
-  }
-}
-```
-
-## How It Works
-
-### Deterministic Engine (No LLM Required)
-
-The deterministic engine uses weighted pattern matching across multiple dimensions:
-
-1. **Severity Scoring** — Each keyword pattern carries a weight; the highest-weighted match determines severity
-2. **Component Matching** — Regex patterns match against 12 known component categories
-3. **Type Detection** — Priority-ordered pattern matching (security > regression > feature > bug)
-4. **Effort Estimation** — Formula based on severity weight, description length, and component count
-
-### LLM-Enhanced Mode
-
-When an LLM endpoint is configured, the agent sends the bug report with a structured prompt and parses the JSON response for higher-accuracy classification.
-
-## Configuration
-
-### Environment Variables
-
-| Variable | Description | Required |
-|----------|-------------|----------|
-| `LLM_API_KEY` | API key for LLM provider | No (enables LLM mode) |
-| `LLM_MODEL` | Model to use for classification | No |
-| `LLM_BASE_URL` | Custom LLM endpoint URL | No |
-
-### Supported LLM Providers
-
-- OpenAI (GPT-4, GPT-4o)
-- Anthropic (Claude)
-- Any OpenAI-compatible endpoint
-
-## Signal Patterns
-
-### Severity Signals
-
-| Pattern | Severity | Weight |
-|---------|----------|--------|
-| `production down`, `data loss`, `security breach` | Blocker | 5.0 |
-| `crash`, `segfault`, `unhandled exception` | Blocker | 5.0 |
-| `security`, `vulnerability`, `CVE` | Blocker | 4.5 |
-| `broken`, `not working`, `regression` | Critical | 3.5 |
-| `incorrect`, `wrong`, `unexpected` | Major | 2.5 |
-| `slow`, `lag`, `timeout` | Major | 2.0 |
-| `cosmetic`, `typo`, `formatting` | Trivial | 0.5 |
-
-### Component Keywords
-
-| Component | Example Keywords |
-|-----------|-----------------|
-| Authentication | login, password, token, session, JWT, OAuth, SSO |
-| Frontend | UI, CSS, HTML, layout, button, modal, React, Vue |
-| API | endpoint, REST, GraphQL, route, controller, middleware |
-| Database | SQL, PostgreSQL, Redis, migration, schema, query |
-| DevOps | CI/CD, Docker, Kubernetes, Terraform, AWS, GCP |
-| Payment | billing, Stripe, checkout, invoice, subscription |
-
-## Testing
+Or install locally in editable mode for development:
 
 ```bash
-npm test
+git clone https://github.com/amanhammadK/stacktrace-cluster.git
+cd stacktrace-cluster
+pip install -e ".[dev]"
 ```
 
-### Test Coverage
+## Usage Examples
 
-- Severity classification accuracy
-- Component detection across all 12 categories
-- Edge cases (empty input, mixed signals, multilingual text)
-- LLM response parsing
-- Deterministic fallback behavior
+### 1. Cluster a mixed-language log file into a Markdown triage table
+
+```bash
+stacktrace-cluster cluster production.log --details
+```
+
+Sample output:
+
+```markdown
+# Crash Triage Report
+
+- **Total crashes:** 48 | **Unique clusters:** 3 | **Deduplication:** 93.8%
+- **Languages:** java=9, javascript=12, python=27
+- **Reference time:** 2026-04-12 12:00:00Z
+
+| Rank | Fingerprint | Score | Count | Lang | Exception | Root Frame | Blast Radius | Last Seen |
+| ---: | :--- | ---: | ---: | :--- | :--- | :--- | :--- | :--- |
+| 1 | `9d4a1e8f2c0b` | 100.0 | 27 | python | `KeyError` | `billing/charge.py:charge_card` | 9 (3 svc, 3 host, 3 usr) | 2026-04-12 12:00:00Z |
+| 2 | `4b81f02a7e19` | 73.4 | 12 | javascript | `TypeError` | `src/auth/session.mjs:extractEmail` | 4 (1 svc, 2 host, 1 usr) | 2026-04-12 11:42:10Z |
+| 3 | `c2198a04d53e` | 54.1 | 9 | java | `java.lang.IllegalStateException` | `com/acme/inventory/StockLedger.java:StockLedger.decrement` | 2 (1 svc, 1 host) | 2026-04-12 10:17:45Z |
+```
+
+### 2. Pipe JSONL crash dumps into structured JSON
+
+```bash
+cat crashes.jsonl | stacktrace-cluster cluster --format json --top 10 --sort-by blast-radius
+```
+
+### 3. CI gate on unique crash count
+
+```bash
+stacktrace-cluster cluster integration-errors.log --min-count 2 --fail-on-clusters 1
+```
+
+Exits with code `1` when the number of unique clusters reaches or exceeds the threshold.
+
+### 4. Inspect canonical fingerprints for individual traces
+
+```bash
+stacktrace-cluster fingerprint app.log --depth 2 --strip-prefix /opt/releases/20260412
+```
+
+### 5. Normalize volatile tokens in raw error text
+
+```bash
+echo "2026-04-12T10:00:00Z req=550e8400-e29b-41d4-a716-446655440000 ptr=0x7f11223344 user_id=42" | stacktrace-cluster normalize
+```
+
+Output:
+
+```text
+<TIMESTAMP> req=<UUID> ptr=<ADDR> user_id=<ID>
+```
+
+## Ranking Formula
+
+Each cluster receives a deterministic composite priority score on a `0.0` to `100.0` scale:
+
+- **Frequency (45%):** logarithmic ratio `log1p(count) / log1p(max_count)` so a single tight retry loop does not hide broader failures.
+- **Recency (30%):** exponential decay `0.5 ** (age_hours / half_life_hours)` relative to the latest event timestamp (or `--now`), defaulting to `0.5` when timestamps are absent.
+- **Blast radius (25%):** normalized count of unique affected surfaces (`services + hosts + users`, falling back to environments or input sources).
+
+## CLI Reference
+
+### Subcommands
+
+| Subcommand | Description |
+| :--- | :--- |
+| `cluster [FILES...]` | Parse logs or JSONL dumps, deduplicate traces, rank clusters, and output Markdown or JSON. |
+| `fingerprint [FILES...]` | Print deterministic `hash_id` and canonical key for each parsed stack trace. |
+| `normalize [FILE]` | Normalize volatile tokens in raw text or log lines. |
+
+### `cluster` Flags
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-f, --format {markdown,json}` | `markdown` | Report output format. |
+| `--input-format {auto,text,jsonl}` | `auto` | Input parsing mode. |
+| `--top N` | none | Return only the top `N` ranked clusters. |
+| `--min-count N` | `1` | Exclude clusters with fewer than `N` occurrences. |
+| `--language {python,javascript,java}` | none | Restrict analysis to a single language. |
+| `--sort-by {score,frequency,recency,blast-radius}` | `score` | Primary cluster ordering dimension. |
+| `--depth N` | `1` | Number of innermost application frames included in the fingerprint. |
+| `--include-lines` | `false` | Include source line numbers in frame fingerprints. |
+| `--include-message` | `false` | Include normalized exception message in fingerprints. |
+| `--strip-prefix PREFIX` | none | Extra mount prefix to strip from file paths (repeatable). |
+| `--half-life-hours FLOAT` | `24.0` | Exponential decay half-life for recency scoring. |
+| `--now ISO_TIMESTAMP` | latest event | Override reference UTC timestamp for recency scoring. |
+| `--details` | `false` | Append per-cluster detail sections to Markdown output. |
+| `--include-events` | `false` | Embed individual crash event records in JSON output. |
+| `-o, --output PATH` | stdout | Write rendered report to a file. |
+| `--fail-on-clusters N` | none | Exit with code `1` if unique cluster count is `>= N`. |
+
+### Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success. |
+| `1` | `--fail-on-clusters` threshold reached or exceeded. |
+| `2` | Invalid arguments, unreadable input, or write error. |
+
+## Development and Testing
+
+```bash
+ruff check src tests
+ruff format --check src tests
+pytest -q
+python -m stacktrace_cluster --help
+```
 
 ## License
 
-MIT
+MIT License. Copyright (c) 2026 Aman Hammad.
